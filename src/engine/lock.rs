@@ -55,6 +55,42 @@ fn try_lock_briefly(file: &File) -> std::result::Result<(), TryLockError> {
     file.try_lock()
 }
 
+/// Open the lock file for writing, creating it if it is missing. NFS emulates
+/// flock with POSIX locks, and an exclusive POSIX lock needs a handle open for
+/// writing. A local flock needs only a handle, so when writing is refused, as
+/// for a lock file root made on an earlier run, open it read-only instead: that
+/// still locks everywhere but NFS. A read-only mount is refused the same way.
+fn open_lock_file(path: &Path) -> std::io::Result<File> {
+    use std::io::ErrorKind;
+    let read_write = || OpenOptions::new().read(true).write(true).clone();
+    // Create only a missing file: asking to create one that exists is refused
+    // in a shared sticky folder when another user owns it (protected_regular).
+    let opened = match read_write().open(path) {
+        Err(err) if err.kind() == ErrorKind::NotFound => {
+            read_write().create(true).truncate(false).open(path)
+        }
+        opened => opened,
+    };
+    match opened {
+        Err(refused)
+            if matches!(
+                refused.kind(),
+                ErrorKind::PermissionDenied | ErrorKind::ReadOnlyFilesystem
+            ) =>
+        {
+            // A missing file is the case the refusal explains, not the open.
+            File::open(path).map_err(|err| {
+                if err.kind() == ErrorKind::NotFound {
+                    refused
+                } else {
+                    err
+                }
+            })
+        }
+        opened => opened,
+    }
+}
+
 pub fn acquire(downloads: &Path) -> Result<RunLock> {
     let path = downloads.join(LOCK_FILE);
     if fs::symlink_metadata(&path).is_ok_and(|meta| meta.file_type().is_symlink()) {
@@ -63,19 +99,9 @@ pub fn acquire(downloads: &Path) -> Result<RunLock> {
             path.display()
         ));
     }
-    // flock needs only a handle, not write access: open an existing lock file
-    // read-only, so one made by root on an earlier run works for every user.
-    let file = match File::open(&path) {
-        Err(err) if err.kind() == std::io::ErrorKind::NotFound => OpenOptions::new()
-            .write(true)
-            .create(true)
-            .truncate(false)
-            .open(&path),
-        opened => opened,
-    }
-    .map_err(|err| {
+    let file = open_lock_file(&path).map_err(|err| {
         anyhow!(
-            "cannot open the lock file {}: {err}; check that this user can read the downloads folder",
+            "cannot open the lock file {}: {err}; check that this user can read and write the downloads folder",
             path.display()
         )
     })?;
@@ -103,13 +129,7 @@ mod tests {
     use std::time::Duration;
 
     fn hold(dir: &Path) -> File {
-        let file = OpenOptions::new()
-            .read(true)
-            .write(true)
-            .create(true)
-            .truncate(false)
-            .open(dir.join(LOCK_FILE))
-            .expect("open lock");
+        let file = open_lock_file(&dir.join(LOCK_FILE)).expect("open lock");
         file.try_lock().expect("take lock");
         file
     }
@@ -134,16 +154,62 @@ mod tests {
         assert!(err.is::<LockHeld>(), "{err}");
     }
 
+    /// Whether the handle was opened for writing: a zero-byte write is refused
+    /// on a read-only handle and changes nothing on a writable one.
+    fn opened_for_writing(mut file: &File) -> bool {
+        use std::io::Write;
+        file.write(&[]).is_ok()
+    }
+
+    #[test]
+    fn an_existing_lock_file_is_opened_for_writing() {
+        // NFS emulates flock with POSIX locks, and an exclusive POSIX lock
+        // needs a handle open for writing.
+        let dir = TempDir::new("lock_existing_rw");
+        let path = dir.join(LOCK_FILE);
+        fs::write(&path, b"").expect("create lock file");
+        let file = open_lock_file(&path).expect("open lock file");
+        assert!(opened_for_writing(&file));
+    }
+
+    #[test]
+    fn a_missing_lock_file_is_created_open_for_writing() {
+        let dir = TempDir::new("lock_missing_rw");
+        let path = dir.join(LOCK_FILE);
+        let file = open_lock_file(&path).expect("create lock file");
+        assert!(path.exists());
+        assert!(opened_for_writing(&file));
+    }
+
     #[test]
     fn a_lock_file_this_user_cannot_write_still_locks() {
-        // Root made it 0644 on an earlier run; a run as another user can still
-        // read it, which is all a lock needs.
+        // Root made it 0644 on an earlier run; a run as another user opens it
+        // read-only, which a local flock accepts (NFS does not). Run as root,
+        // the file opens read-write, so only `just test`'s rerun as nobody
+        // reaches the fallback.
         let dir = TempDir::new("lock_read_only");
         let path = dir.join(LOCK_FILE);
         fs::write(&path, b"").expect("create lock file");
         let mut perms = fs::metadata(&path).expect("meta").permissions();
         perms.set_readonly(true);
         fs::set_permissions(&path, perms).expect("chmod 0444");
-        assert!(acquire(&dir).is_ok());
+        let _first = acquire(&dir).expect("first run locks");
+        let err = acquire(&dir).err().expect("second run is refused");
+        assert!(err.is::<LockHeld>(), "{err}");
+    }
+
+    #[test]
+    fn a_lock_file_that_cannot_be_created_names_the_refusal() {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = TempDir::new("lock_no_create");
+        fs::set_permissions(&*dir, fs::Permissions::from_mode(0o555)).expect("chmod dir 0555");
+        let writable = fs::write(dir.join("probe"), b"").is_ok();
+        let err = acquire(&dir).err();
+        fs::set_permissions(&*dir, fs::Permissions::from_mode(0o755)).expect("chmod dir back");
+        if writable {
+            return; // root writes anyway; `just test` reruns this as nobody
+        }
+        let err = err.expect("no lock file can be made").to_string();
+        assert!(err.contains("ermission denied"), "{err}");
     }
 }
