@@ -53,6 +53,7 @@
 
 ### Fixed
 
+- The lock that keeps a second scan or link off the same downloads folder now holds on NFS. Before, every run after the first on an NFS downloads folder warned `cannot lock … (Bad file descriptor)` and ran unprotected, so a cron run and a dashboard run could work on the folder at once. A lock file this user cannot write, such as one root made on an earlier run, still cannot be locked on NFS and gets the warning. [#16]
 - The dashboard shows a time of an hour or more as hours and minutes, such as `6h 20m`, in the elapsed time, the time left and how long the last run took. Before, it counted only minutes and seconds, so a long scan read `380:12`. [#15]
 - The dashboard exits once its terminal closes, after stopping any scan or link it started as its cancel key does, which it waits up to 30 seconds for. Before, a dashboard whose terminal closed without a hang-up signal reaching it (the shell killed along with the window, or the dashboard started under `nohup`) kept running at a full CPU core until killed by hand, and a run it had started went on alone. [#13]
 - A scan or link run as a user who cannot write to the downloads folder, on a downloads folder with no space left, or as a user who cannot read the media folder, stops before it walks anything and says which folder and why. Before, such a scan could hash for hours and then fail to save its cache. `dejaview config validate`, every scan and link, and the dashboard's path editor now check a configuration the same way and name every problem at once. [#7]
@@ -98,3 +99,4 @@
 [#11]: https://github.com/BattermanZ/DejaView/issues/11
 [#13]: https://github.com/BattermanZ/DejaView/issues/13
 [#15]: https://github.com/BattermanZ/DejaView/pull/15
+[#16]: https://github.com/BattermanZ/DejaView/issues/16
